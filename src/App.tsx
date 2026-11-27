@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   Bookmark,
@@ -21,10 +21,15 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import { RateCardTable } from './components/RateCardTable';
 import { RouteMap } from './components/RouteMap';
 import {
+  addRecentSearchLocation,
+  clearRecentSearchLocations,
   computeRoute,
   estimateFares,
   fetchRatesMetadata,
+  loadCurrentSessionFromStorage,
+  loadRecentSearchLocations,
   reverseGeocode,
+  saveCurrentSessionToStorage,
   syncRatesMetadata,
 } from './lib/clientApi';
 import {
@@ -74,15 +79,26 @@ export default function App() {
     }
   }, [isDark]);
 
+  const [initialSession] = useState(() => loadCurrentSessionFromStorage());
   const [activeTab, setActiveTab] = useState<ActiveTab>('calculator');
-  const [market, setMarket] = useState<MarketCode>('PH');
-  const [mode, setMode] = useState<ServiceMode>('delivery');
+  const [market, setMarket] = useState<MarketCode>(() => initialSession?.market ?? 'PH');
+  const [mode, setMode] = useState<ServiceMode>(() => initialSession?.mode ?? 'delivery');
 
   const marketConfig = MARKETS[market];
 
-  const [pickup, setPickup] = useState<LatLngPoint | null>(marketConfig.samplePickup);
-  const [dropoff, setDropoff] = useState<LatLngPoint | null>(marketConfig.sampleDropoff);
-  const [activePinTarget, setActivePinTarget] = useState<'A' | 'B'>('A');
+  const [pickup, setPickup] = useState<LatLngPoint | null>(() =>
+    initialSession ? initialSession.pickup : MARKETS.PH.samplePickup
+  );
+  const [dropoff, setDropoff] = useState<LatLngPoint | null>(() =>
+    initialSession ? initialSession.dropoff : MARKETS.PH.sampleDropoff
+  );
+  const [gpsLocation, setGpsLocation] = useState<LatLngPoint | null>(() => initialSession?.gpsLocation ?? null);
+  const [recentLocations, setRecentLocations] = useState<LatLngPoint[]>(() => loadRecentSearchLocations());
+  const [activePinTarget, setActivePinTarget] = useState<'A' | 'B'>(() =>
+    initialSession && !initialSession.dropoff ? 'B' : 'A'
+  );
+  const gpsLookupInFlightRef = useRef<boolean>(false);
+  const gpsAutoPromptedRef = useRef<boolean>(false);
 
   const [distanceKm, setDistanceKm] = useState<number>(3.8);
   const [durationMin, setDurationMin] = useState<number>(14);
@@ -150,6 +166,17 @@ export default function App() {
   useEffect(() => {
     void loadRatesMeta(market);
   }, [market, loadRatesMeta]);
+
+  // Persist current route, mode, market, and GPS state in browser localStorage
+  useEffect(() => {
+    saveCurrentSessionToStorage({
+      market,
+      mode,
+      pickup,
+      dropoff,
+      gpsLocation,
+    });
+  }, [market, mode, pickup, dropoff, gpsLocation]);
 
   // Recalculate road route whenever pickup & dropoff change
   useEffect(() => {
@@ -247,6 +274,76 @@ export default function App() {
     setTollFee(0);
   };
 
+  const recordRecentLocation = useCallback((point: LatLngPoint) => {
+    setRecentLocations(addRecentSearchLocation(point));
+  }, []);
+
+  const handleSelectPickupPoint = useCallback(
+    (point: LatLngPoint) => {
+      setPickup(point);
+      recordRecentLocation(point);
+      if (!dropoff) setActivePinTarget('B');
+    },
+    [dropoff, recordRecentLocation]
+  );
+
+  const handleSelectDropoffPoint = useCallback(
+    (point: LatLngPoint) => {
+      setDropoff(point);
+      recordRecentLocation(point);
+    },
+    [recordRecentLocation]
+  );
+
+  const handleGpsResolved = useCallback(
+    (point: LatLngPoint) => {
+      setGpsLocation(point);
+      recordRecentLocation(point);
+    },
+    [recordRecentLocation]
+  );
+
+  const handleRequestGpsBias = useCallback(
+    (centerMap = false) => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+      if (gpsLookupInFlightRef.current) return;
+      if (!centerMap && (gpsLocation || gpsAutoPromptedRef.current)) return;
+
+      if (!centerMap) {
+        gpsAutoPromptedRef.current = true;
+      }
+      gpsLookupInFlightRef.current = true;
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          let address = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+          try {
+            address = await reverseGeocode(lat, lng);
+          } finally {
+            gpsLookupInFlightRef.current = false;
+            const resolved: LatLngPoint = { lat, lng, address };
+            setGpsLocation(resolved);
+            if (centerMap && !pickup) {
+              setPickup(resolved);
+              recordRecentLocation(resolved);
+            }
+          }
+        },
+        () => {
+          gpsLookupInFlightRef.current = false;
+        },
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      );
+    },
+    [gpsLocation, pickup, recordRecentLocation]
+  );
+
+  const handleClearRecent = useCallback(() => {
+    clearRecentSearchLocations();
+    setRecentLocations([]);
+  }, []);
+
   const handleMapPick = useCallback(
     async (target: 'A' | 'B', lat: number, lng: number) => {
       const fallbackAddress = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
@@ -266,8 +363,9 @@ export default function App() {
       } else {
         setDropoff(resolved);
       }
+      recordRecentLocation(resolved);
     },
-    [dropoff]
+    [dropoff, recordRecentLocation]
   );
 
   const handleSwapPoints = () => {
@@ -448,6 +546,8 @@ export default function App() {
                   center={marketConfig.defaultCenter}
                   pickup={pickup}
                   dropoff={dropoff}
+                  gpsLocation={gpsLocation}
+                  recentLocations={recentLocations}
                   routeGeometry={routeGeometry}
                   distanceKm={distanceKm}
                   durationMin={durationMin}
@@ -456,12 +556,15 @@ export default function App() {
                   activePinTarget={activePinTarget}
                   onChangePinTarget={setActivePinTarget}
                   onMapPick={handleMapPick}
-                  onSelectPickup={(pt) => setPickup(pt)}
-                  onSelectDropoff={(pt) => setDropoff(pt)}
+                  onSelectPickup={handleSelectPickupPoint}
+                  onSelectDropoff={handleSelectDropoffPoint}
                   onClearPickup={() => setPickup(null)}
                   onClearDropoff={() => setDropoff(null)}
                   onSwapPoints={handleSwapPoints}
                   onClearPins={handleClearPins}
+                  onGpsResolved={handleGpsResolved}
+                  onRequestGpsBias={handleRequestGpsBias}
+                  onClearRecent={handleClearRecent}
                 />
               </div>
 
@@ -532,12 +635,14 @@ export default function App() {
                       value={pickup}
                       market={market}
                       isMapTarget={activePinTarget === 'A'}
-                      onSelect={(pt) => {
-                        setPickup(pt);
-                        if (!dropoff) setActivePinTarget('B');
-                      }}
+                      gpsLocation={gpsLocation}
+                      recentLocations={recentLocations}
+                      onSelect={handleSelectPickupPoint}
                       onClear={() => setPickup(null)}
                       onActivateMapPin={() => setActivePinTarget('A')}
+                      onGpsResolved={handleGpsResolved}
+                      onRequestGpsBias={() => handleRequestGpsBias(false)}
+                      onClearRecent={handleClearRecent}
                       allowGeolocation
                       placeholder="Type pickup street, mall, or building..."
                     />
@@ -560,9 +665,14 @@ export default function App() {
                       value={dropoff}
                       market={market}
                       isMapTarget={activePinTarget === 'B'}
-                      onSelect={(pt) => setDropoff(pt)}
+                      gpsLocation={gpsLocation}
+                      recentLocations={recentLocations}
+                      onSelect={handleSelectDropoffPoint}
                       onClear={() => setDropoff(null)}
                       onActivateMapPin={() => setActivePinTarget('B')}
+                      onGpsResolved={handleGpsResolved}
+                      onRequestGpsBias={() => handleRequestGpsBias(false)}
+                      onClearRecent={handleClearRecent}
                       placeholder="Type destination street, mall, or city..."
                     />
                   </div>

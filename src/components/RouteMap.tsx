@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
-import { ArrowUpDown, LocateFixed, Navigation, RotateCcw } from 'lucide-react';
+import { ArrowUpDown, Crosshair, LocateFixed, Navigation, RotateCcw } from 'lucide-react';
 import { isBackendAvailable } from '../lib/clientApi';
 import type { LatLngPoint, MarketCode } from '../lib/rates';
 import { LocationSearchInput } from './LocationSearchInput';
@@ -11,6 +11,8 @@ interface RouteMapProps {
   center: [number, number];
   pickup: LatLngPoint | null;
   dropoff: LatLngPoint | null;
+  gpsLocation: LatLngPoint | null;
+  recentLocations: LatLngPoint[];
   routeGeometry: Array<[number, number]>;
   distanceKm: number;
   durationMin: number;
@@ -25,6 +27,9 @@ interface RouteMapProps {
   onClearDropoff: () => void;
   onSwapPoints: () => void;
   onClearPins: () => void;
+  onGpsResolved: (point: LatLngPoint) => void;
+  onRequestGpsBias: (centerMap?: boolean) => void;
+  onClearRecent: () => void;
 }
 
 function createPinIcon(label: 'A' | 'B') {
@@ -51,6 +56,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   center,
   pickup,
   dropoff,
+  gpsLocation,
+  recentLocations,
   routeGeometry,
   distanceKm,
   durationMin,
@@ -65,16 +72,21 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   onClearDropoff,
   onSwapPoints,
   onClearPins,
+  onGpsResolved,
+  onRequestGpsBias,
+  onClearRecent,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const markerARef = useRef<L.Marker | null>(null);
   const markerBRef = useRef<L.Marker | null>(null);
+  const gpsMarkerRef = useRef<L.CircleMarker | null>(null);
   const polylineRef = useRef<L.Polyline | null>(null);
 
   const activeTargetRef = useRef(activePinTarget);
   const onMapPickRef = useRef(onMapPick);
+  const pendingCenterGpsRef = useRef(false);
 
   useEffect(() => {
     activeTargetRef.current = activePinTarget;
@@ -126,9 +138,39 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       tileLayerRef.current = null;
       markerARef.current = null;
       markerBRef.current = null;
+      gpsMarkerRef.current = null;
       polylineRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (gpsLocation) {
+      if (!gpsMarkerRef.current) {
+        gpsMarkerRef.current = L.circleMarker([gpsLocation.lat, gpsLocation.lng], {
+          radius: 7,
+          color: '#FFFFFF',
+          weight: 2.5,
+          fillColor: '#0284C7',
+          fillOpacity: 1,
+        })
+          .bindTooltip('Your GPS Location')
+          .addTo(map);
+      } else {
+        gpsMarkerRef.current.setLatLng([gpsLocation.lat, gpsLocation.lng]);
+      }
+
+      if (pendingCenterGpsRef.current) {
+        pendingCenterGpsRef.current = false;
+        map.setView([gpsLocation.lat, gpsLocation.lng], 15);
+      }
+    } else if (gpsMarkerRef.current) {
+      gpsMarkerRef.current.remove();
+      gpsMarkerRef.current = null;
+    }
+  }, [gpsLocation]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -202,9 +244,20 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     if (pickup && dropoff) {
       const bounds = L.latLngBounds([pickup.lat, pickup.lng], [dropoff.lat, dropoff.lng]);
       map.fitBounds(bounds, { paddingTopLeft: [40, 145], paddingBottomRight: [40, 75], maxZoom: 15 });
+    } else if (gpsLocation) {
+      map.setView([gpsLocation.lat, gpsLocation.lng], 15);
     } else {
       map.setView(center, 13);
     }
+  };
+
+  const handleFocusMyGps = () => {
+    if (gpsLocation && mapRef.current) {
+      mapRef.current.setView([gpsLocation.lat, gpsLocation.lng], 15);
+    } else {
+      pendingCenterGpsRef.current = true;
+    }
+    onRequestGpsBias(true);
   };
 
   return (
@@ -221,14 +274,19 @@ export const RouteMap: React.FC<RouteMapProps> = ({
             value={pickup}
             market={market}
             isMapTarget={activePinTarget === 'A'}
+            gpsLocation={gpsLocation}
+            recentLocations={recentLocations}
             onSelect={(pt) => {
               onSelectPickup(pt);
               if (!dropoff) onChangePinTarget('B');
             }}
             onClear={onClearPickup}
             onActivateMapPin={() => onChangePinTarget('A')}
+            onGpsResolved={onGpsResolved}
+            onRequestGpsBias={() => onRequestGpsBias(false)}
+            onClearRecent={onClearRecent}
             allowGeolocation
-            placeholder="Search Point A (Pickup)..."
+            placeholder="Search Point A (GPS-biased)..."
             compact
           />
           <LocationSearchInput
@@ -238,10 +296,15 @@ export const RouteMap: React.FC<RouteMapProps> = ({
             value={dropoff}
             market={market}
             isMapTarget={activePinTarget === 'B'}
+            gpsLocation={gpsLocation}
+            recentLocations={recentLocations}
             onSelect={onSelectDropoff}
             onClear={onClearDropoff}
             onActivateMapPin={() => onChangePinTarget('B')}
-            placeholder="Search Point B (Drop-off)..."
+            onGpsResolved={onGpsResolved}
+            onRequestGpsBias={() => onRequestGpsBias(false)}
+            onClearRecent={onClearRecent}
+            placeholder="Search Point B (GPS-biased)..."
             compact
           />
           <div className="flex items-center justify-between pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -250,6 +313,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
               <strong className={activePinTarget === 'A' ? 'text-orange-600 dark:text-orange-400' : 'text-emerald-700 dark:text-emerald-400'}>
                 Point {activePinTarget}
               </strong>
+              {gpsLocation && ' · GPS Ready'}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -272,7 +336,16 @@ export const RouteMap: React.FC<RouteMapProps> = ({
           </div>
         </div>
 
-        <div className="pointer-events-auto hidden sm:flex items-center gap-1.5 shrink-0">
+        <div className="pointer-events-auto flex items-center gap-1.5 shrink-0 self-end sm:self-auto">
+          <button
+            type="button"
+            onClick={handleFocusMyGps}
+            title="Center map on my GPS"
+            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Crosshair className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+            <span>My GPS</span>
+          </button>
           <button
             type="button"
             onClick={handleFitRoute}

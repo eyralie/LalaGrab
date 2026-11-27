@@ -158,7 +158,8 @@ export async function syncRatesMetadata(market: MarketCode): Promise<{
 
 export async function searchLocations(
   query: string,
-  market: MarketCode
+  market: MarketCode,
+  gpsBias?: { lat: number; lng: number } | null
 ): Promise<SearchLocationResult[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
@@ -166,8 +167,12 @@ export async function searchLocations(
   const hasBackend = await isBackendAvailable();
   if (hasBackend) {
     try {
+      const biasParams =
+        gpsBias && Number.isFinite(gpsBias.lat) && Number.isFinite(gpsBias.lng)
+          ? `&lat=${encodeURIComponent(gpsBias.lat)}&lng=${encodeURIComponent(gpsBias.lng)}`
+          : '';
       const res = await fetch(
-        `/api/geocode/search?q=${encodeURIComponent(trimmed)}&market=${encodeURIComponent(market)}`
+        `/api/geocode/search?q=${encodeURIComponent(trimmed)}&market=${encodeURIComponent(market)}${biasParams}`
       );
       if (res.ok) {
         const data = (await res.json()) as { results?: SearchLocationResult[] };
@@ -178,7 +183,9 @@ export async function searchLocations(
     }
   }
 
-  const [biasLat, biasLng] = MARKETS[market].defaultCenter;
+  const [defaultLat, defaultLng] = MARKETS[market].defaultCenter;
+  const biasLat = gpsBias && Number.isFinite(gpsBias.lat) ? gpsBias.lat : defaultLat;
+  const biasLng = gpsBias && Number.isFinite(gpsBias.lng) ? gpsBias.lng : defaultLng;
   try {
     const res = await fetch(
       `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&lat=${biasLat}&lon=${biasLng}&limit=6&lang=en`
@@ -407,3 +414,84 @@ export async function estimateFares(params: {
     },
   };
 }
+
+const CURRENT_SESSION_KEY = 'routefare_current_session_v1';
+const RECENT_LOCATIONS_KEY = 'routefare_recent_locations_v1';
+
+export interface PersistedSessionState {
+  market: MarketCode;
+  mode: ServiceMode;
+  pickup: LatLngPoint | null;
+  dropoff: LatLngPoint | null;
+  gpsLocation: LatLngPoint | null;
+  updatedAt: string;
+}
+
+export function saveCurrentSessionToStorage(state: Omit<PersistedSessionState, 'updatedAt'>): void {
+  try {
+    const payload: PersistedSessionState = {
+      ...state,
+      updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(CURRENT_SESSION_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadCurrentSessionFromStorage(): PersistedSessionState | null {
+  try {
+    const raw = localStorage.getItem(CURRENT_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedSessionState>;
+    if (!parsed.market || !Object.prototype.hasOwnProperty.call(MARKETS, parsed.market)) {
+      return null;
+    }
+    return {
+      market: parsed.market,
+      mode: parsed.mode === 'ride' ? 'ride' : 'delivery',
+      pickup: parsed.pickup || null,
+      dropoff: parsed.dropoff || null,
+      gpsLocation: parsed.gpsLocation || null,
+      updatedAt: parsed.updatedAt || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function loadRecentSearchLocations(): LatLngPoint[] {
+  try {
+    const raw = localStorage.getItem(RECENT_LOCATIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LatLngPoint[]).slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addRecentSearchLocation(point: LatLngPoint): LatLngPoint[] {
+  const existing = loadRecentSearchLocations();
+  const filtered = existing.filter(
+    (item) =>
+      Math.abs(item.lat - point.lat) > 0.0004 ||
+      Math.abs(item.lng - point.lng) > 0.0004
+  );
+  const next = [point, ...filtered].slice(0, 8);
+  try {
+    localStorage.setItem(RECENT_LOCATIONS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+  return next;
+}
+
+export function clearRecentSearchLocations(): void {
+  try {
+    localStorage.removeItem(RECENT_LOCATIONS_KEY);
+  } catch {
+    // Ignore
+  }
+}
+

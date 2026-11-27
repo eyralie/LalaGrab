@@ -414,7 +414,13 @@ async function createServer() {
       return;
     }
 
-    const [biasLat, biasLng] = MARKETS[market].defaultCenter;
+    const qLat = Number(req.query.lat);
+    const qLng = Number(req.query.lng);
+    const hasGpsBias = req.query.lat !== undefined && req.query.lng !== undefined && isValidCoord(qLat, qLng);
+    const [defaultLat, defaultLng] = MARKETS[market].defaultCenter;
+    const biasLat = hasGpsBias ? qLat : defaultLat;
+    const biasLng = hasGpsBias ? qLng : defaultLng;
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
 
