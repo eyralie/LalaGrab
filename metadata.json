@@ -1,0 +1,6 @@
+{
+  "name": "RouteFare — Lalamove & Grab Fare Estimator",
+  "description": "Installable mobile-ready web app for accurate Lalamove and Grab delivery and ride fare calculation with interactive map pinpointing, address search, and official API rate integration.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
